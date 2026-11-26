@@ -1,9 +1,9 @@
+import re
 import requests
 import frappe
 from frappe.utils import getdate
 
 BASE_URL = "https://app.adjoltz.com/api/v1"
-STRIPE_PREFIX = "https://buy.stripe.com/"
 
 
 def _headers():
@@ -28,6 +28,27 @@ def _call(method, path, payload=None):
     return data
 
 
+def _normalize_phone(raw):
+    """Return the number in a form Adjoltz understands for any country."""
+    s = (raw or "").strip()
+    digits = re.sub(r"\D", "", s)
+    if not digits:
+        return ""
+    if s.startswith("+"):
+        return "+" + digits
+    if digits.startswith("00"):
+        return "+" + digits[2:]
+    if digits.startswith("971") and len(digits) == 12:
+        return "+" + digits
+    if digits.startswith("91") and len(digits) == 12:
+        return "+" + digits
+    if len(digits) == 10 and digits[0] in "6789":     # Indian mobile without code
+        return "+91" + digits
+    if len(digits) == 9 and digits.startswith("5"):   # UAE mobile without leading 0
+        return "+971" + digits
+    return digits                                      # e.g. 05xxxxxxxx: Adjoltz adds +971
+
+
 def _collect():
     """Return (month, rows, skipped) from Draft Payment Collections."""
     names = frappe.get_all("Payment Collection", filters={"docstatus": 0},
@@ -43,10 +64,9 @@ def _collect():
         months.add(min(dates).strftime("%Y-%m"))
         rows.append({
             "customer": children[0].customer_name,
-            "phone": doc.mobile_number or "",
+            "phone": _normalize_phone(doc.mobile_number),
             "amount": str(doc.total_amount or ""),
             "link": (doc.stripe_payment_link or "").strip(),
-            "_name": name,   # local only, removed before sending
         })
     if not rows:
         frappe.throw("No Draft Payment Collections found.")
@@ -56,20 +76,8 @@ def _collect():
     return months.pop(), rows, skipped
 
 
-def _clean(rows):
-    return [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
-
-
 def _check_perm():
     frappe.has_permission("Monthly Invoice Creation", "write", throw=True)
-
-
-@frappe.whitelist()
-def preview():
-    _check_perm()
-    month, rows, skipped = _collect()
-    result = _call("POST", "/paylinks/check", {"month": month, "rows": _clean(rows)})
-    return {"month": month, "total": len(rows), "skipped_local": skipped, "check": result}
 
 
 @frappe.whitelist()
@@ -81,8 +89,8 @@ def send(docname, request_id):
     result = _call("POST", "/paylinks/send", {
         "month": month,
         "request_id": request_id,
-        "skip_already_sent": True,
-        "rows": _clean(rows),
+        "confirm_repeat": True,      # always send, even if sent before this month
+        "rows": rows,
     })
     if result.get("campaign_id") and frappe.db.exists("Monthly Invoice Creation", docname):
         frappe.db.set_value("Monthly Invoice Creation", docname, {
@@ -96,9 +104,8 @@ def send(docname, request_id):
 def send_test(phone):
     _check_perm()
     month, rows, _ = _collect()
-    row = _clean(rows)[0]
-    row["phone"] = phone
-    row["amount"] = "1"
+    phone = _normalize_phone(phone)
+    row = dict(rows[0], phone=phone, amount="1")
     return _call("POST", "/paylinks/test", {"phone": phone, "month": month, "row": row})
 
 
