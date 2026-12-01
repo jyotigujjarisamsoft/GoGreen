@@ -80,17 +80,15 @@ def _check_perm():
     frappe.has_permission("Monthly Invoice Creation", "write", throw=True)
 
 
-def _month_start_template():
-    """Name of the WhatsApp-approved month-start template, as it is called in Adjoltz.
+MONTH_START_TEMPLATE_ID = "1174101521632945"   # Adjoltz template_id for the month-start message
 
-    Set it once with:
-        bench --site <site> set-config adjoltz_month_start_template "<template name>"
+
+def _month_start_template():
+    """Adjoltz template_id of the WhatsApp-approved month-start template.
+
+    Site config key adjoltz_month_start_template (if set) overrides the default.
     """
-    name = frappe.conf.get("adjoltz_month_start_template")
-    if not name:
-        frappe.throw("Month-start template is not set in site config "
-                     "(adjoltz_month_start_template).")
-    return name
+    return frappe.conf.get("adjoltz_month_start_template") or MONTH_START_TEMPLATE_ID
 
 
 def _send(docname, request_id, template=None, confirm_repeat=True):
@@ -105,7 +103,7 @@ def _send(docname, request_id, template=None, confirm_repeat=True):
         "rows": rows,
     }
     if template:
-        payload["template"] = template   # Adjoltz field that picks the WhatsApp template
+        payload["template_id"] = template   # Adjoltz field that picks the WhatsApp template
     result = _call("POST", "/paylinks/send", payload)
     if result.get("campaign_id") and frappe.db.exists("Monthly Invoice Creation", docname):
         frappe.db.set_value("Monthly Invoice Creation", docname, {
@@ -147,7 +145,7 @@ def send_test(phone, month_start=0):
     row = dict(rows[0], phone=phone, amount="1")
     payload = {"phone": phone, "month": month, "row": row}
     if frappe.utils.cint(month_start):
-        payload["template"] = _month_start_template()
+        payload["template_id"] = _month_start_template()
     return _call("POST", "/paylinks/test", payload)
 
 
