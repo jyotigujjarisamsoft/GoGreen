@@ -13300,22 +13300,13 @@ def _get_active_stripe_payment_links(session):
     return links
 
 
-def _index_links_by_metadata(links):
-    """Map every metadata value -> list of payment links."""
+METADATA_KEY = "payment_collection"
 
-    index = {}
-
-    for link in links:
-        for value in (link.get("metadata") or {}).values():
-            if not value:
-                continue
-
-            bucket = index.setdefault(str(value).strip(), [])
-
-            if not any(l["id"] == link["id"] for l in bucket):
-                bucket.append(link)
-
-    return index
+DOCSTATUS_LABEL = {
+    0: "Draft",
+    1: "Submitted",
+    2: "Cancelled",
+}
 
 
 def _publish(event, user, data):
@@ -13369,40 +13360,53 @@ def run_payment_link_deactivation(user):
         session = requests.Session()
         session.auth = (secret_key, "")
 
-        # 1. Submitted Payment Collections only
-        records = frappe.get_all(
-            "Payment Collection",
-            filters={"docstatus": 1},
-            fields=["name", "stripe_payment_link"],
-            order_by="creation asc",
-        )
-
         _publish(event_progress, user, {
             "current": 0, "total": 1,
             "message": "Fetching active Payment Links from Stripe..."
         })
 
-        # 2. All active Stripe links, indexed by metadata value
+        # 1. All active Stripe links
         active_links = _get_active_stripe_payment_links(session)
-        links_by_metadata = _index_links_by_metadata(active_links)
 
-        # 3. Build the work list: (payment collection, stripe link)
+        # 2. Status of every Payment Collection in the system
+        #    (deleted ones simply won't be in this map)
+        pc_status = {
+            pc.name: pc.docstatus
+            for pc in frappe.get_all(
+                "Payment Collection",
+                fields=["name", "docstatus"],
+            )
+        }
+
+        # 3. Decide what to do with each active link
         results = []
         work = []
+        no_metadata = 0
 
-        for record in records:
-            matched = links_by_metadata.get(record.name, [])
+        for link in active_links:
+            metadata = link.get("metadata") or {}
+            pc_name = (metadata.get(METADATA_KEY) or "").strip()
 
-            if not matched:
+            # Links without payment_collection metadata are left alone
+            if not pc_name:
+                no_metadata += 1
+                continue
+
+            docstatus = pc_status.get(pc_name)
+
+            # Draft Payment Collection -> keep link active
+            if docstatus == 0:
                 results.append({
-                    "payment_collection": record.name,
-                    "status": "No Active Link",
-                    "message": "No active Stripe Payment Link has this ID in its metadata."
+                    "payment_collection": pc_name,
+                    "payment_link_id": link.get("id"),
+                    "pc_status": "Draft",
+                    "status": "Skipped (Draft)",
+                    "message": "Payment Collection is in Draft, link kept active."
                 })
                 continue
 
-            for link in matched:
-                work.append((record, link))
+            pc_state = DOCSTATUS_LABEL.get(docstatus, "Deleted / Not Found")
+            work.append((pc_name, pc_state, link))
 
         total = len(work)
 
@@ -13411,9 +13415,8 @@ def run_payment_link_deactivation(user):
 
             batch = work[start:start + BATCH_SIZE]
 
-            for record, link in batch:
+            for pc_name, pc_state, link in batch:
                 link_id = link.get("id")
-                link_url = link.get("url") or record.stripe_payment_link
 
                 try:
                     updated = _stripe_request(
@@ -13430,15 +13433,16 @@ def run_payment_link_deactivation(user):
 
                 except Exception:
                     frappe.log_error(
-                        title="Stripe Payment Link Deactivation Failed: " + record.name,
+                        title="Stripe Payment Link Deactivation Failed: " + pc_name,
                         message=frappe.get_traceback(),
                     )
                     status, message = "Failed", "Check Error Log for the Stripe API error."
 
                 results.append({
-                    "payment_collection": record.name,
+                    "payment_collection": pc_name,
                     "payment_link_id": link_id,
-                    "payment_link": link_url,
+                    "payment_link": link.get("url"),
+                    "pc_status": pc_state,
                     "status": status,
                     "message": message,
                 })
@@ -13448,7 +13452,7 @@ def run_payment_link_deactivation(user):
             _publish(event_progress, user, {
                 "current": done,
                 "total": total,
-                "message": f"Deactivated batch: {done} of {total} links processed"
+                "message": f"{done} of {total} links processed"
             })
 
             # Commit error logs per batch so nothing is lost if the job dies.
@@ -13457,17 +13461,20 @@ def run_payment_link_deactivation(user):
             if done < total:
                 time.sleep(PAUSE_BETWEEN_BATCHES)
 
+        deactivated_rows = [r for r in results if r["status"] == "Deactivated"]
+
         summary = {
-            "total_records": len(records),
             "total_active_links_checked": len(active_links),
-            "total_links_matched": total,
-            "deactivated": sum(1 for r in results if r["status"] == "Deactivated"),
+            "links_without_metadata": no_metadata,
+            "skipped_draft": sum(1 for r in results if r["status"] == "Skipped (Draft)"),
+            "deactivated": len(deactivated_rows),
+            "deactivated_submitted": sum(1 for r in deactivated_rows if r["pc_status"] == "Submitted"),
+            "deactivated_cancelled": sum(1 for r in deactivated_rows if r["pc_status"] == "Cancelled"),
+            "deactivated_deleted": sum(1 for r in deactivated_rows if r["pc_status"] == "Deleted / Not Found"),
             "failed": sum(1 for r in results if r["status"] == "Failed"),
-            "no_active_link": sum(1 for r in results if r["status"] == "No Active Link"),
         }
 
-        # Send counts + only the rows worth looking at (failures),
-        # so the message stays small even with thousands of links.
+        # Send counts + only failed rows, so the message stays small.
         _publish(event_done, user, {
             "success": True,
             "summary": summary,
