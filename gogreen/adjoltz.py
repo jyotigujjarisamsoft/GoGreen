@@ -80,18 +80,33 @@ def _check_perm():
     frappe.has_permission("Monthly Invoice Creation", "write", throw=True)
 
 
-@frappe.whitelist()
-def send(docname, request_id):
+def _month_start_template():
+    """Name of the WhatsApp-approved month-start template, as it is called in Adjoltz.
+
+    Set it once with:
+        bench --site <site> set-config adjoltz_month_start_template "<template name>"
+    """
+    name = frappe.conf.get("adjoltz_month_start_template")
+    if not name:
+        frappe.throw("Month-start template is not set in site config "
+                     "(adjoltz_month_start_template).")
+    return name
+
+
+def _send(docname, request_id, template=None, confirm_repeat=True):
     _check_perm()
     if not request_id:
         frappe.throw("request_id is required.")
     month, rows, skipped = _collect()
-    result = _call("POST", "/paylinks/send", {
+    payload = {
         "month": month,
         "request_id": request_id,
-        "confirm_repeat": True,      # always send, even if sent before this month
+        "confirm_repeat": confirm_repeat,
         "rows": rows,
-    })
+    }
+    if template:
+        payload["template"] = template   # Adjoltz field that picks the WhatsApp template
+    result = _call("POST", "/paylinks/send", payload)
     if result.get("campaign_id") and frappe.db.exists("Monthly Invoice Creation", docname):
         frappe.db.set_value("Monthly Invoice Creation", docname, {
             "adjoltz_campaign_id": result["campaign_id"],
@@ -100,13 +115,40 @@ def send(docname, request_id):
     return {"month": month, "skipped_local": skipped, "result": result}
 
 
+# ---------------------------------------------------------------------------
+# Weekly reminders (existing button "Send Reminders") – unchanged behaviour
+# ---------------------------------------------------------------------------
 @frappe.whitelist()
-def send_test(phone):
+def send(docname, request_id):
+    return _send(docname, request_id)   # Adjoltz default (weekly reminder) template
+
+
+# ---------------------------------------------------------------------------
+# Month-start payment links (new button "Send Month-Start Payment Links")
+# Template text (approved by WhatsApp):
+#   Hi {name}, Your Go Green car wash payable is ready: AED {amount}.
+#   Tap {payment_link} below to pay securely by card.
+#   Already paid? Kindly ignore this message. Go Green Car Wash
+# {name} = first row customer_name, {amount} = total_amount,
+# {payment_link} = stripe_payment_link of each Draft Payment Collection.
+# ---------------------------------------------------------------------------
+@frappe.whitelist()
+def send_month_start(docname, request_id):
+    return _send(docname, request_id,
+                 template=_month_start_template(),
+                 confirm_repeat=False)   # Adjoltz refuses a second month-start run for the same month
+
+
+@frappe.whitelist()
+def send_test(phone, month_start=0):
     _check_perm()
     month, rows, _ = _collect()
     phone = _normalize_phone(phone)
     row = dict(rows[0], phone=phone, amount="1")
-    return _call("POST", "/paylinks/test", {"phone": phone, "month": month, "row": row})
+    payload = {"phone": phone, "month": month, "row": row}
+    if frappe.utils.cint(month_start):
+        payload["template"] = _month_start_template()
+    return _call("POST", "/paylinks/test", payload)
 
 
 @frappe.whitelist()
