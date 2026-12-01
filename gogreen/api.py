@@ -13238,32 +13238,57 @@ def get_cleaner_clusters():
 
     return [d.parent for d in clusters]
     
+import time
+
 import frappe
 import requests
 
 
 STRIPE_PAYMENT_LINKS_URL = "https://api.stripe.com/v1/payment_links"
 
+BATCH_SIZE = 50              # links processed per batch
+PAUSE_BETWEEN_BATCHES = 1    # seconds; keeps us well under Stripe rate limits
+MAX_RETRIES = 4              # retries on 429 / 5xx / network errors
+JOB_ID = "deactivate_stripe_payment_collection_links"
 
-def _get_active_stripe_payment_links(secret_key):
-    """Fetch ALL active Payment Links from Stripe (handles pagination)."""
+
+# ---------------------------------------------------------------------------
+# Stripe helpers
+# ---------------------------------------------------------------------------
+
+def _stripe_request(session, method, url, **kwargs):
+    """Call Stripe with retry + backoff on rate limits and temporary errors."""
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            response = session.request(method, url, timeout=30, **kwargs)
+        except requests.RequestException:
+            if attempt == MAX_RETRIES:
+                raise
+            time.sleep(2 ** attempt)
+            continue
+
+        if response.status_code == 429 or response.status_code >= 500:
+            if attempt == MAX_RETRIES:
+                response.raise_for_status()
+            retry_after = response.headers.get("Retry-After")
+            time.sleep(float(retry_after) if retry_after else 2 ** attempt)
+            continue
+
+        response.raise_for_status()
+        return response.json()
+
+
+def _get_active_stripe_payment_links(session):
+    """Fetch ALL active Payment Links from Stripe (100 per page)."""
 
     links = []
-    params = {
-        "active": "true",
-        "limit": 100
-    }
+    params = {"active": "true", "limit": 100}
 
     while True:
-        response = requests.get(
-            STRIPE_PAYMENT_LINKS_URL,
-            auth=(secret_key, ""),
-            params=params,
-            timeout=30
+        payload = _stripe_request(
+            session, "GET", STRIPE_PAYMENT_LINKS_URL, params=params
         )
-        response.raise_for_status()
-
-        payload = response.json()
         page = payload.get("data", [])
         links.extend(page)
 
@@ -13276,146 +13301,188 @@ def _get_active_stripe_payment_links(secret_key):
 
 
 def _index_links_by_metadata(links):
-    """
-    Map every metadata value -> list of payment links.
-    So if a link has metadata {"payment_collection": "PC-0001"},
-    index["PC-0001"] will contain that link.
-    """
+    """Map every metadata value -> list of payment links."""
 
     index = {}
 
     for link in links:
-        metadata = link.get("metadata") or {}
-
-        for value in metadata.values():
+        for value in (link.get("metadata") or {}).values():
             if not value:
                 continue
 
-            key = str(value).strip()
-            bucket = index.setdefault(key, [])
+            bucket = index.setdefault(str(value).strip(), [])
 
-            # Avoid adding the same link twice if two metadata
-            # fields hold the same value.
             if not any(l["id"] == link["id"] for l in bucket):
                 bucket.append(link)
 
     return index
 
 
+def _publish(event, user, data):
+    frappe.publish_realtime(event, data, user=user, after_commit=False)
+
+
+# ---------------------------------------------------------------------------
+# Button API: only queues the job, returns immediately (no timeout)
+# ---------------------------------------------------------------------------
+
 @frappe.whitelist()
 def deactivate_payment_collection_links():
 
-    secret_key = frappe.conf.get("stripe_secret_key")
-
-    if not secret_key:
+    if not frappe.conf.get("stripe_secret_key"):
         frappe.throw("Stripe secret key is not configured.")
 
-    # Only SUBMITTED Payment Collections (docstatus = 1).
-    records = frappe.get_all(
-        "Payment Collection",
-        filters={
-            "docstatus": 1
-        },
-        fields=[
-            "name",
-            "stripe_payment_link"
-        ],
-        order_by="creation asc"
-    )
+    from frappe.utils.background_jobs import is_job_enqueued
 
-    if not records:
+    if is_job_enqueued(JOB_ID):
         return {
-            "total_records": 0,
-            "total_active_links_checked": 0,
-            "results": []
+            "queued": False,
+            "message": "Deactivation is already running. Please wait for it to finish."
         }
 
-    # Fetch active Stripe Payment Links once, then match by metadata.
+    frappe.enqueue(
+        "gogreen.api.run_payment_link_deactivation",
+        queue="long",
+        timeout=7200,
+        job_id=JOB_ID,
+        user=frappe.session.user,
+    )
+
+    return {
+        "queued": True,
+        "message": "Deactivation started in the background."
+    }
+
+
+# ---------------------------------------------------------------------------
+# Background job: does the actual work in batches
+# ---------------------------------------------------------------------------
+
+def run_payment_link_deactivation(user):
+
+    event_progress = "stripe_deactivation_progress"
+    event_done = "stripe_deactivation_done"
+
     try:
-        active_links = _get_active_stripe_payment_links(secret_key)
-    except Exception:
-        frappe.log_error(
-            title="Stripe: Failed to fetch active Payment Links",
-            message=frappe.get_traceback()
+        secret_key = frappe.conf.get("stripe_secret_key")
+
+        session = requests.Session()
+        session.auth = (secret_key, "")
+
+        # 1. Submitted Payment Collections only
+        records = frappe.get_all(
+            "Payment Collection",
+            filters={"docstatus": 1},
+            fields=["name", "stripe_payment_link"],
+            order_by="creation asc",
         )
-        frappe.throw(
-            "Could not fetch Payment Links from Stripe. "
-            "Check Error Log for details."
-        )
 
-    links_by_metadata = _index_links_by_metadata(active_links)
+        _publish(event_progress, user, {
+            "current": 0, "total": 1,
+            "message": "Fetching active Payment Links from Stripe..."
+        })
 
-    results = []
+        # 2. All active Stripe links, indexed by metadata value
+        active_links = _get_active_stripe_payment_links(session)
+        links_by_metadata = _index_links_by_metadata(active_links)
 
-    for record in records:
+        # 3. Build the work list: (payment collection, stripe link)
+        results = []
+        work = []
 
-        matched_links = links_by_metadata.get(record.name, [])
+        for record in records:
+            matched = links_by_metadata.get(record.name, [])
 
-        if not matched_links:
-            results.append({
-                "payment_collection": record.name,
-                "status": "No Active Link",
-                "message": (
-                    "No active Stripe Payment Link has this "
-                    "Payment Collection ID in its metadata."
-                )
-            })
-            continue
+            if not matched:
+                results.append({
+                    "payment_collection": record.name,
+                    "status": "No Active Link",
+                    "message": "No active Stripe Payment Link has this ID in its metadata."
+                })
+                continue
 
-        for link in matched_links:
+            for link in matched:
+                work.append((record, link))
 
-            link_id = link.get("id")
-            link_url = link.get("url") or record.stripe_payment_link
+        total = len(work)
 
-            try:
-                response = requests.post(
-                    STRIPE_PAYMENT_LINKS_URL + "/" + link_id,
-                    auth=(secret_key, ""),
-                    data={
-                        "active": "false"
-                    },
-                    timeout=30
-                )
-                response.raise_for_status()
+        # 4. Deactivate in batches
+        for start in range(0, total, BATCH_SIZE):
 
-                updated = response.json()
+            batch = work[start:start + BATCH_SIZE]
 
-                if updated.get("active") is False:
-                    results.append({
-                        "payment_collection": record.name,
-                        "payment_link_id": link_id,
-                        "payment_link": link_url,
-                        "status": "Deactivated",
-                        "message": "Stripe Payment Link deactivated successfully."
-                    })
-                else:
-                    results.append({
-                        "payment_collection": record.name,
-                        "payment_link_id": link_id,
-                        "payment_link": link_url,
-                        "status": "Failed",
-                        "message": "Stripe did not confirm deactivation."
-                    })
+            for record, link in batch:
+                link_id = link.get("id")
+                link_url = link.get("url") or record.stripe_payment_link
 
-            except Exception:
-                frappe.log_error(
-                    title=(
-                        "Stripe Payment Link Deactivation Failed: "
-                        + record.name
-                    ),
-                    message=frappe.get_traceback()
-                )
+                try:
+                    updated = _stripe_request(
+                        session,
+                        "POST",
+                        STRIPE_PAYMENT_LINKS_URL + "/" + link_id,
+                        data={"active": "false"},
+                    )
+
+                    if updated.get("active") is False:
+                        status, message = "Deactivated", "Stripe Payment Link deactivated successfully."
+                    else:
+                        status, message = "Failed", "Stripe did not confirm deactivation."
+
+                except Exception:
+                    frappe.log_error(
+                        title="Stripe Payment Link Deactivation Failed: " + record.name,
+                        message=frappe.get_traceback(),
+                    )
+                    status, message = "Failed", "Check Error Log for the Stripe API error."
 
                 results.append({
                     "payment_collection": record.name,
                     "payment_link_id": link_id,
                     "payment_link": link_url,
-                    "status": "Failed",
-                    "message": "Check Error Log for the Stripe API error."
+                    "status": status,
+                    "message": message,
                 })
 
-    return {
-        "total_records": len(records),
-        "total_active_links_checked": len(active_links),
-        "results": results
-    }      
+            done = min(start + BATCH_SIZE, total)
+
+            _publish(event_progress, user, {
+                "current": done,
+                "total": total,
+                "message": f"Deactivated batch: {done} of {total} links processed"
+            })
+
+            # Commit error logs per batch so nothing is lost if the job dies.
+            frappe.db.commit()
+
+            if done < total:
+                time.sleep(PAUSE_BETWEEN_BATCHES)
+
+        summary = {
+            "total_records": len(records),
+            "total_active_links_checked": len(active_links),
+            "total_links_matched": total,
+            "deactivated": sum(1 for r in results if r["status"] == "Deactivated"),
+            "failed": sum(1 for r in results if r["status"] == "Failed"),
+            "no_active_link": sum(1 for r in results if r["status"] == "No Active Link"),
+        }
+
+        # Send counts + only the rows worth looking at (failures),
+        # so the message stays small even with thousands of links.
+        _publish(event_done, user, {
+            "success": True,
+            "summary": summary,
+            "failed_rows": [r for r in results if r["status"] == "Failed"],
+        })
+
+    except Exception:
+        frappe.log_error(
+            title="Stripe Payment Link Deactivation Job Failed",
+            message=frappe.get_traceback(),
+        )
+        frappe.db.commit()
+
+        _publish(event_done, user, {
+            "success": False,
+            "message": "The background job failed. Check the Error Log. "
+                       "You can click the button again; it will continue with links that are still active."
+        })
