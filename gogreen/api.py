@@ -9866,7 +9866,7 @@ def old_create_single_payment_collection_link(
         
  
 @frappe.whitelist()
-def deactivate_payment_collection_links(from_date, to_date):
+def old_deactivate_payment_collection_links(from_date, to_date):
 
     if not from_date or not to_date:
         frappe.throw("Please select From Date and To Date.")
@@ -13236,4 +13236,186 @@ def get_cleaner_clusters():
         ORDER BY parent
     """, (cleaner_email,), as_dict=True)
 
-    return [d.parent for d in clusters]       
+    return [d.parent for d in clusters]
+    
+import frappe
+import requests
+
+
+STRIPE_PAYMENT_LINKS_URL = "https://api.stripe.com/v1/payment_links"
+
+
+def _get_active_stripe_payment_links(secret_key):
+    """Fetch ALL active Payment Links from Stripe (handles pagination)."""
+
+    links = []
+    params = {
+        "active": "true",
+        "limit": 100
+    }
+
+    while True:
+        response = requests.get(
+            STRIPE_PAYMENT_LINKS_URL,
+            auth=(secret_key, ""),
+            params=params,
+            timeout=30
+        )
+        response.raise_for_status()
+
+        payload = response.json()
+        page = payload.get("data", [])
+        links.extend(page)
+
+        if not payload.get("has_more") or not page:
+            break
+
+        params["starting_after"] = page[-1]["id"]
+
+    return links
+
+
+def _index_links_by_metadata(links):
+    """
+    Map every metadata value -> list of payment links.
+    So if a link has metadata {"payment_collection": "PC-0001"},
+    index["PC-0001"] will contain that link.
+    """
+
+    index = {}
+
+    for link in links:
+        metadata = link.get("metadata") or {}
+
+        for value in metadata.values():
+            if not value:
+                continue
+
+            key = str(value).strip()
+            bucket = index.setdefault(key, [])
+
+            # Avoid adding the same link twice if two metadata
+            # fields hold the same value.
+            if not any(l["id"] == link["id"] for l in bucket):
+                bucket.append(link)
+
+    return index
+
+
+@frappe.whitelist()
+def deactivate_payment_collection_links():
+
+    secret_key = frappe.conf.get("stripe_secret_key")
+
+    if not secret_key:
+        frappe.throw("Stripe secret key is not configured.")
+
+    # Only SUBMITTED Payment Collections (docstatus = 1).
+    records = frappe.get_all(
+        "Payment Collection",
+        filters={
+            "docstatus": 1
+        },
+        fields=[
+            "name",
+            "stripe_payment_link"
+        ],
+        order_by="creation asc"
+    )
+
+    if not records:
+        return {
+            "total_records": 0,
+            "total_active_links_checked": 0,
+            "results": []
+        }
+
+    # Fetch active Stripe Payment Links once, then match by metadata.
+    try:
+        active_links = _get_active_stripe_payment_links(secret_key)
+    except Exception:
+        frappe.log_error(
+            title="Stripe: Failed to fetch active Payment Links",
+            message=frappe.get_traceback()
+        )
+        frappe.throw(
+            "Could not fetch Payment Links from Stripe. "
+            "Check Error Log for details."
+        )
+
+    links_by_metadata = _index_links_by_metadata(active_links)
+
+    results = []
+
+    for record in records:
+
+        matched_links = links_by_metadata.get(record.name, [])
+
+        if not matched_links:
+            results.append({
+                "payment_collection": record.name,
+                "status": "No Active Link",
+                "message": (
+                    "No active Stripe Payment Link has this "
+                    "Payment Collection ID in its metadata."
+                )
+            })
+            continue
+
+        for link in matched_links:
+
+            link_id = link.get("id")
+            link_url = link.get("url") or record.stripe_payment_link
+
+            try:
+                response = requests.post(
+                    STRIPE_PAYMENT_LINKS_URL + "/" + link_id,
+                    auth=(secret_key, ""),
+                    data={
+                        "active": "false"
+                    },
+                    timeout=30
+                )
+                response.raise_for_status()
+
+                updated = response.json()
+
+                if updated.get("active") is False:
+                    results.append({
+                        "payment_collection": record.name,
+                        "payment_link_id": link_id,
+                        "payment_link": link_url,
+                        "status": "Deactivated",
+                        "message": "Stripe Payment Link deactivated successfully."
+                    })
+                else:
+                    results.append({
+                        "payment_collection": record.name,
+                        "payment_link_id": link_id,
+                        "payment_link": link_url,
+                        "status": "Failed",
+                        "message": "Stripe did not confirm deactivation."
+                    })
+
+            except Exception:
+                frappe.log_error(
+                    title=(
+                        "Stripe Payment Link Deactivation Failed: "
+                        + record.name
+                    ),
+                    message=frappe.get_traceback()
+                )
+
+                results.append({
+                    "payment_collection": record.name,
+                    "payment_link_id": link_id,
+                    "payment_link": link_url,
+                    "status": "Failed",
+                    "message": "Check Error Log for the Stripe API error."
+                })
+
+    return {
+        "total_records": len(records),
+        "total_active_links_checked": len(active_links),
+        "results": results
+    }      

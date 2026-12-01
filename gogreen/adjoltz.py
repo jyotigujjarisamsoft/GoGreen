@@ -49,31 +49,37 @@ def _normalize_phone(raw):
     return digits                                      # e.g. 05xxxxxxxx: Adjoltz adds +971
 
 
-def _collect():
-    """Return (month, rows, skipped) from Draft Payment Collections."""
+def _collect(check_month=True):
+    """Return (month, rows, skipped) from Draft Payment Collections.
+
+    Month = posting date of the FIRST row in Sales Invoice Collection.
+    Each row carries its own month; the top-level month is taken from the
+    first Draft Payment Collection.
+    """
     names = frappe.get_all("Payment Collection", filters={"docstatus": 0},
                            pluck="name", order_by="creation asc")
-    rows, skipped, months = [], [], set()
+    rows, skipped = [], []
     for name in names:
         doc = frappe.get_doc("Payment Collection", name)
         children = doc.sales_invoice_collection or []
-        dates = [getdate(c.posting_date) for c in children if c.posting_date]
-        if not children or not dates:
-            skipped.append({"name": name, "reason": "No invoice rows / posting date"})
+        if not children or not children[0].posting_date:
+            skipped.append({"name": name, "reason": "No invoice rows / posting date in first row"})
             continue
-        months.add(min(dates).strftime("%Y-%m"))
+        first = children[0]
         rows.append({
-            "customer": children[0].customer_name,
+            "customer": first.customer_name,
             "phone": _normalize_phone(doc.mobile_number),
             "amount": str(doc.total_amount or ""),
             "link": (doc.stripe_payment_link or "").strip(),
+            "month": getdate(first.posting_date).strftime("%Y-%m"),
         })
     if not rows:
         frappe.throw("No Draft Payment Collections found.")
-    if len(months) > 1:
+    months = {r["month"] for r in rows}
+    if check_month and len(months) > 1:
         frappe.throw("Draft Payment Collections span more than one month: "
                      + ", ".join(sorted(months)) + ". Please fix before sending.")
-    return months.pop(), rows, skipped
+    return rows[0]["month"], rows, skipped
 
 
 def _check_perm():
@@ -91,11 +97,14 @@ def _month_start_template():
     return frappe.conf.get("adjoltz_month_start_template") or MONTH_START_TEMPLATE_ID
 
 
-def _send(docname, request_id, template=None, confirm_repeat=True):
+def _send(docname, request_id, template=None, confirm_repeat=True, check_month=True,
+          row_month=True):
     _check_perm()
     if not request_id:
         frappe.throw("request_id is required.")
-    month, rows, skipped = _collect()
+    month, rows, skipped = _collect(check_month=check_month)
+    if not row_month:                    # month-start template has no month in it
+        rows = [{k: v for k, v in r.items() if k != "month"} for r in rows]
     payload = {
         "month": month,
         "request_id": request_id,
@@ -118,7 +127,9 @@ def _send(docname, request_id, template=None, confirm_repeat=True):
 # ---------------------------------------------------------------------------
 @frappe.whitelist()
 def send(docname, request_id):
-    return _send(docname, request_id)   # Adjoltz default (weekly reminder) template
+    return _send(docname, request_id,    # Adjoltz default (weekly reminder) template
+                 confirm_repeat=True,    # always send
+                 check_month=False)      # send all Draft Payment Collections, any month
 
 
 # ---------------------------------------------------------------------------
@@ -134,15 +145,19 @@ def send(docname, request_id):
 def send_month_start(docname, request_id):
     return _send(docname, request_id,
                  template=_month_start_template(),
-                 confirm_repeat=False)   # Adjoltz refuses a second month-start run for the same month
+                 confirm_repeat=True,    # always send, even if links went out before
+                 check_month=False,      # send all Draft Payment Collections, any month
+                 row_month=False)        # no month in the month-start message
 
 
 @frappe.whitelist()
 def send_test(phone, month_start=0):
     _check_perm()
-    month, rows, _ = _collect()
+    month, rows, _ = _collect(check_month=False)
     phone = _normalize_phone(phone)
     row = dict(rows[0], phone=phone, amount="1")
+    if frappe.utils.cint(month_start):
+        row.pop("month", None)           # month-start template has no month
     payload = {"phone": phone, "month": month, "row": row}
     if frappe.utils.cint(month_start):
         payload["template_id"] = _month_start_template()
